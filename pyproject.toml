@@ -1,0 +1,11 @@
+[project]
+name = "strata-bridge"
+version = "0.1.0"
+description = "Run Strata models in LM Studio (and share them over LM Link) through a custom engine backend"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []          # the standard library only
+
+[tool.uv]
+package = false
+python-preference = "only-managed"   # uv's own CPython: independent of mise/pyenv shims and the system Python
