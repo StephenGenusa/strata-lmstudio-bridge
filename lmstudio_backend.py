@@ -239,11 +239,12 @@ def run_configs(sdir: Path, paths: list[str], manage: bool = True) -> list[dict]
             print(f"  skipped   {f} (no --native model or model_name)")
             continue
         host = c.get("host") or "127.0.0.1"
+        mmproj = (c.get("vision") or {}).get("mmproj") if "--vision" in a else None
         port = int(c.get("port", 8080))
         models.append({"gguf": a[a.index("--native") + 1], "name": c["model_name"],
                        "url": f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}",
                        "api_key": c.get("api_key"), "start": start_command(sdir, f, port) if manage else None,
-                       "config": str(f)})
+                       "config": str(f), "mmproj": mmproj})
     if not models:
         sys.exit(f"no Strata run config (strata-*.json) in {sdir}: run Strata's setup first, or pass --config")
     return models
@@ -319,6 +320,17 @@ def install(a) -> None:
         wanted.add(folder)
         for p in parts:
             link(folder / p.name, p)
+        if x.get("mmproj"):                # LM Studio takes images for a model with an mmproj-*.gguf next to it
+            proj = Path(x["mmproj"])
+            if proj.is_file():
+                link(folder / (proj.name if proj.name.startswith("mmproj") else "mmproj-" + proj.name), proj)
+            else:
+                print(f"  skipped   {proj}: missing, so LM Studio will not send this model images")
+        for p in folder.iterdir():         # a link that is no longer wanted (a dropped vision projector)
+            if p.is_symlink() and p.name not in {q.name for q in parts} and not (
+                    x.get("mmproj") and Path(x["mmproj"]).is_file() and os.path.samefile(p, x["mmproj"])):
+                p.unlink()
+                say("removed", p)
     prune_models(home, keep=wanted)
 
     if not a.no_patch_strata:
@@ -395,7 +407,8 @@ def lmstudio_settings(home: Path, models: list[dict]) -> list[tuple[bool, str, s
     sizes = []
     for x in models:
         try:
-            sizes.append((sum(p.stat().st_size for p in shards(Path(x["gguf"]))), x["name"]))
+            proj = [Path(x["mmproj"])] if x.get("mmproj") else []    # LM Studio counts the projector too
+            sizes.append((sum(p.stat().st_size for p in shards(Path(x["gguf"])) + proj), x["name"]))
         except OSError:
             pass
     g = s.get("modelLoadingGuardrails") or {}

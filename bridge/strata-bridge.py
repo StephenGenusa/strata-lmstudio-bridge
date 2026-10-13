@@ -315,8 +315,104 @@ class Handler(BaseHTTPRequestHandler):
             req["model"] = strata["name"]
             log(f"chat: {len(req.get('messages', []))} messages stream={req.get('stream')} "
                 f"max_tokens={req.get('max_tokens')}" + (f" tools={len(req['tools'])}" if req.get("tools") else ""))
-            body = json.dumps(req).encode()
+            return self.chat(json.dumps(req).encode())
         self.proxy("POST", body)
+
+    def write_chunk(self, data):
+        if data:
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            self.wfile.flush()
+
+    def chat(self, body):
+        """POST /v1/chat/completions, sent once more when it fails before the reply's first token: an engine error
+        then (such as swift's one-off `verify: instantiate: out of memory`, after which Strata restarts its engine)
+        is not passed on; the bridge waits until Strata is ready and sends the request again, once. A 503 from a
+        Strata whose engine is (re)starting is waited out the same way, up to wait_for_strata_s. Once a token has
+        been passed on, the reply, errors included, goes to LM Studio as Strata sends it."""
+        deadline = time.time() + CFG.get("wait_for_strata_s", 600)
+        retried, started = False, False                 # started: LM Studio has had our 200 and stream headers
+        while True:
+            try:
+                c, r = upstream("POST", self.path, body, timeout=3600)
+            except OSError as e:
+                return self.chat_error(started, 502, f"Strata not reachable: {e}")
+            if "text/event-stream" not in (r.getheader("Content-Type") or ""):
+                data = r.read()
+                c.close()
+                if (r.status == 503 or (r.status == 500 and not retried)) and time.time() < deadline:
+                    retried |= r.status == 500
+                    log(f"retry: Strata answered {r.status} before the reply ({data[:200].decode(errors='replace')})")
+                    if why := wait_until_ready(deadline):
+                        return self.chat_error(started, 503, why)
+                    continue
+                if started:
+                    return self.chat_error(True, r.status, data.decode(errors="replace"))
+                self.send_response(r.status)
+                self.send_header("Content-Type", r.getheader("Content-Type") or "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if not started:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                started = True
+            held, buf, error, committed = [], b"", None, False
+            try:
+                while True:
+                    data = r.read1(65536)
+                    if not data:
+                        break
+                    if committed:
+                        self.write_chunk(data)
+                        continue
+                    buf += data
+                    while not committed and error is None and b"\n\n" in buf:
+                        ev, buf = buf.split(b"\n\n", 1)
+                        kind = sse_kind(ev)
+                        if kind == "comment":                 # keep-alives while Strata reads the prompt
+                            self.write_chunk(ev + b"\n\n")
+                        elif kind == "error":
+                            error = ev
+                        else:
+                            held.append(ev + b"\n\n")
+                            committed = kind == "token"
+                    if error is not None:
+                        break
+                    if committed:
+                        self.write_chunk(b"".join(held) + buf)
+                        held, buf = [], b""
+            except OSError:      # LM Studio stopped the stream: drop the upstream so Strata cancels the request
+                log("client went away; closing the upstream request")
+                c.close()
+                return
+            c.close()
+            if error is not None and not retried and time.time() < deadline:
+                retried = True
+                log(f"retry: Strata's reply failed before its first token ({error[6:300].decode(errors='replace')})")
+                if why := wait_until_ready(deadline):
+                    return self.chat_error(started, 503, why)
+                continue
+            try:
+                self.write_chunk(b"".join(held) + (error + b"\n\ndata: [DONE]\n\n" if error is not None else b"")
+                                 + buf)
+                self.wfile.write(b"0\r\n\r\n")
+            except OSError:
+                pass
+            return
+
+    def chat_error(self, started, code, message):
+        if not started:
+            return self.send_json(code, {"error": {"message": message, "type": "server_error", "code": code}})
+        try:
+            self.write_chunk(b"data: " + json.dumps({"error": {"message": message, "type": "server_error"}}).encode()
+                             + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"0\r\n\r\n")
+        except OSError:
+            pass
 
     def proxy(self, method, body):
         try:
@@ -349,6 +445,45 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+
+def sse_kind(ev):
+    """An SSE event of a chat reply: 'comment', 'error', 'token' (the reply has begun: text, reasoning, a tool call,
+    a finish or usage) or 'other' (the role chunk, [DONE])."""
+    data = b"".join(line[5:].strip() for line in ev.split(b"\n") if line.startswith(b"data:"))
+    if not data:
+        return "comment"
+    if data == b"[DONE]":
+        return "other"
+    try:
+        c = json.loads(data)
+    except ValueError:
+        return "token"
+    if not isinstance(c, dict):
+        return "token"
+    if "error" in c:
+        return "error"
+    if c.get("usage"):
+        return "token"
+    for ch in c.get("choices") or []:
+        d = ch.get("delta") or {}
+        if ch.get("finish_reason") or any(d.get(k) for k in ("content", "reasoning_content", "reasoning", "tool_calls")):
+            return "token"
+    return "other"
+
+
+def wait_until_ready(deadline):
+    """Wait (at least a second, for Strata to notice its engine is gone) until Strata serves this model, loaded.
+    Returns None when it does, else why not (Strata serves another model, or the wait ran out)."""
+    time.sleep(1)
+    while time.time() < deadline:
+        up, serving, loaded = strata_health()
+        if up and serving != strata["name"]:
+            return wrong_model(serving)
+        if up and loaded:
+            return None
+        time.sleep(1)
+    return "Strata was not ready again in time to send the request once more"
 
 
 srv = ThreadingHTTPServer((opt("--host", "127.0.0.1"), int(opt("--port"))), Handler)

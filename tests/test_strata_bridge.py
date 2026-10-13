@@ -73,8 +73,18 @@ class H(BaseHTTPRequestHandler):
         self.reply(404, {})
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        open(os.path.join(os.path.dirname(cfg_path), "chats.log"), "a").write(json.dumps(body) + "\n")
-        c = ('data: {"choices":[{"delta":{"content":"Hi from %s"}}]}\n\ndata: [DONE]\n\n' % cfg["model_name"]).encode()
+        here = os.path.dirname(cfg_path)
+        open(os.path.join(here, "chats.log"), "a").write(json.dumps(body) + "\n")
+        fail = os.path.join(here, "fail.json")         # failures to play, one per chat: the test writes them
+        modes = json.load(open(fail)) if os.path.exists(fail) else []
+        mode = modes.pop(0) if modes else None
+        json.dump(modes, open(fail, "w"))
+        if mode in (500, 503):
+            return self.reply(mode, {"error": {"type": "server_error", "message": "engine starting"}})
+        role = 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n: keep-alive\n\n'
+        err = 'data: {"error": {"type": "server_error", "message": "verify: instantiate: out of memory"}}\n\n'
+        tok = 'data: {"choices":[{"delta":{"content":"Hi from %s"}}]}\n\n' % cfg["model_name"]
+        c = (role + {"error_first": err, "error_after_token": tok + err}.get(mode, tok) + "data: [DONE]\n\n").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(c)))
@@ -135,6 +145,7 @@ class Base(unittest.TestCase):
         (self.strata / "serve" / "server.py").write_text(FAKE_STRATA)
         models = t / "models"
         models.mkdir()
+        (models / "mmproj-Swift-BF16.gguf").write_bytes(b"GGUF")
         self.port = free_port()
         self.gguf = {}
         for tag, name, file in (("coder-iq1_m", CODER, "Coder"), ("swift-iq3_xxs", SWIFT, "Swift")):
@@ -142,8 +153,10 @@ class Base(unittest.TestCase):
                 (models / f"{file}-0000{part}-of-00002.gguf").write_bytes(b"GGUF")
             self.gguf[name] = models / f"{file}-00001-of-00002.gguf"
             cfg = self.strata / f"strata-{tag}.json"
+            vision = {"args": ["--native", str(self.gguf[name]), "--vision"],    # swift sees, as in Strata's config
+                      "vision": {"mmproj": str(models / "mmproj-Swift-BF16.gguf")}} if file == "Swift" else {}
             cfg.write_text(json.dumps({"args": ["--native", str(self.gguf[name])], "model_name": name,
-                                       "port": self.port, "fake_load_s": 1}))
+                                       "port": self.port, "fake_load_s": 1, **vision}))
             run = self.strata / f"run-{tag}.sh"                # as Strata's setup writes it
             run.write_text(f'#!/bin/sh\ncd "{self.strata}"\nexec "{sys.executable}" "{self.strata}/serve/server.py" '
                            f'"--engine" "strata" "--config" "{cfg}" "--port" "{self.port}" "--open"\n')
@@ -268,6 +281,20 @@ class InstallTest(Base):
         self.assertNotIn("--open", start["argv"])
         self.assertTrue(start["from"].endswith("run-coder-iq1_m.sh"))
         self.assertIn("Nothing to change.", self.run_tool("install", "--select").stdout)
+
+    def test_a_vision_projector_is_linked_and_dropped_with_vision(self):
+        self.run_tool("install")
+        folder = self.home / "models" / "strata" / SWIFT
+        self.assertEqual(os.readlink(folder / "mmproj-Swift-BF16.gguf"), str(self.gguf[SWIFT].parent / "mmproj-Swift-BF16.gguf"))
+        self.assertFalse(any(p.name.startswith("mmproj") for p in (self.home / "models" / "strata" / CODER).iterdir()))
+        self.assertIn("Nothing to change.", self.run_tool("install").stdout)
+        cfg = self.strata / "strata-swift-iq3_xxs.json"
+        c = json.loads(cfg.read_text())
+        c["args"].remove("--vision")                          # vision turned off in Strata's run config
+        cfg.write_text(json.dumps(c))
+        self.assertIn("removed", self.run_tool("install").stdout)
+        self.assertFalse((folder / "mmproj-Swift-BF16.gguf").exists())
+        self.assertTrue((folder / self.gguf[SWIFT].name).is_symlink())
 
     def test_a_changed_file_is_put_back(self):
         self.run_tool("install")
@@ -414,6 +441,36 @@ class BridgeTest(Base):
             self.assertEqual((sent["tools"], sent["tool_choice"], sent["messages"], sent["stream"]),
                              (tools, "auto", msgs, stream))
         self.assertIn("chat: 3 messages stream=False max_tokens=None tools=1", (self.dest / "strata-bridge.log").read_text())
+
+    def fail(self, *modes):
+        (self.strata / "fail.json").write_text(json.dumps(list(modes)))
+
+    def chats_sent(self):
+        return len((self.strata / "chats.log").read_text().splitlines())
+
+    def test_an_error_before_the_first_token_is_retried_once_unseen(self):
+        for modes in (["error_first"], [500], [503, 503]):
+            self.fail(*modes)
+            before = self.chats_sent() if (self.strata / "chats.log").exists() else 0
+            code, out = self.chat(self.bport)
+            self.assertEqual(code, 200, modes)
+            self.assertIn(b"Hi from " + CODER.encode(), out)
+            self.assertNotIn(b"out of memory", out)
+            self.assertEqual(out.count(b'"role"'), 1)             # the failed attempt's role chunk is not passed on
+            self.assertEqual(self.chats_sent() - before, len(modes) + 1)
+        self.assertIn("retry: Strata's reply failed before its first token", (self.dest / "strata-bridge.log").read_text())
+
+    def test_a_second_error_or_one_after_a_token_is_passed_on(self):
+        self.fail("error_first", "error_first")
+        code, out = self.chat(self.bport)
+        self.assertEqual(code, 200)
+        self.assertIn(b"out of memory", out)
+        self.assertEqual(self.chats_sent(), 2)                   # retried once, not more
+        self.fail("error_after_token")
+        code, out = self.chat(self.bport)
+        self.assertIn(b"Hi from", out)
+        self.assertIn(b"out of memory", out)
+        self.assertEqual(self.chats_sent(), 3)                   # a reply under way is never sent twice
 
     def test_strata_down_after_the_load_is_503_not_a_crash(self):
         self.engines[0].kill()                                # the Strata started by hand
